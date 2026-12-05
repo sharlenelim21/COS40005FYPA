@@ -148,10 +148,10 @@ router.post("/landmark-callback", async (req: Request, res: Response): Promise<v
       return;
     }
 
-    // Stored exactly as the GPU service sent it -- anterior/inferior is decided once, geometrically,
-    // in landmark_inference_api.py's _assign_rvip_classes, and must never be re-labelled afterward
-    // (a Y-position re-check here could silently flip a slice the geometric classifier got right,
-    // e.g. at the 0/360 wrap it specifically exists to handle).
+    // Stored exactly as the GPU service sent it -- rv_insertion_1/rv_insertion_2 are the model's raw
+    // channel order (the anterior/inferior geometric check was removed per the client's 2026-12
+    // decision), and must never be re-labelled afterward (a Y-position re-check here could silently
+    // flip a slice from what was actually stored).
     const result = req.body?.result;
     // Accept all response formats:
     //   Old format:          { predictions: [...], total_frames, model_used, image_dimensions }

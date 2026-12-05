@@ -31,8 +31,9 @@ const serviceLocation = "LandmarkRoutes";
 
 const parseCompletedLandmarkJobResult = (job: any) => {
   try {
-    // Stored exactly as the GPU service sent it -- anterior/inferior is decided once, geometrically,
-    // by landmark_inference_api.py's _assign_rvip_classes, and must never be re-labelled on every read.
+    // Stored exactly as the GPU service sent it -- rv_insertion_1/rv_insertion_2 are the model's raw
+    // channel order (per the client's 2026-12 decision to remove the anterior/inferior geometric
+    // check), and must never be re-labelled on every read.
     const r = typeof job.result === "string" ? JSON.parse(job.result) : job.result;
     if (!r) return null;
 

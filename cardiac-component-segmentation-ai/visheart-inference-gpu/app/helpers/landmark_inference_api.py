@@ -9,7 +9,6 @@ Models are loaded at startup by model_init.landmark_model_lifespan().
 """
 
 import importlib.util
-import math
 import os
 import sys
 import logging
@@ -257,116 +256,6 @@ def _heatmap_to_coord(heatmap_ch: np.ndarray, H_orig: int, W_orig: int):
 
 
 # ---------------------------------------------------------------------------
-# RVIP anterior/inferior class check
-#
-# The model outputs two RVIP heatmap channels in a fixed training order
-# (channel 0, channel 1) with no anatomical identity attached — downstream
-# (bullseye_analysis.compute_alignment_angle) trusts "rv_insertion_1 =
-# anterior, rv_insertion_2 = inferior" purely on that training convention.
-# This computes the actual anterior/inferior identity geometrically from
-# each point's angle around the LV centroid and reorders lm1/lm2 to match,
-# so a model output in the "wrong" channel order gets corrected before it
-# is stored, rather than propagating a silently-swapped alignment.
-#
-# Geometry: angles measured anti-clockwise from the LV centroid. The point
-# at the smaller angle is inferior; the point at the larger angle is
-# anterior (client correction, 2026-11-27 — the training classes are the
-# other way round from what was first assumed: class 1 is inferior, class 2
-# is anterior). See Landmark-logic-Sharlene.pdf for the original derivation.
-# ---------------------------------------------------------------------------
-
-def _lv_centroid_from_mask(seg_2d: Optional[np.ndarray], lv_class: float = 3.0) -> Optional[tuple[float, float]]:
-    """Centroid (cx, cy) of the LV cavity class in a slice mask, or None if absent."""
-    if seg_2d is None:
-        return None
-    ys, xs = np.where(np.round(seg_2d) == lv_class)
-    if xs.size == 0:
-        return None
-    return float(xs.mean()), float(ys.mean())
-
-
-def _assign_rvip_classes(
-    point_a: tuple[float, float],
-    point_b: tuple[float, float],
-    centroid: tuple[float, float],
-) -> tuple[tuple[float, float], tuple[float, float], bool]:
-    """
-    Classify two RVIP points as (anterior, inferior) using their angular
-    position around the LV centroid.
-
-    Quadrant-based, not a plain angle comparison: within the same quadrant
-    the smaller angle wins, as before, but a plain "smaller angle wins"
-    comparison gets the Q4->Q1 case backwards (a point at 350 degrees reads
-    as "larger" than one at 10 degrees, even though it is the earlier one
-    going anti-clockwise around the 0/360 wrap). Quadrant order fixes that,
-    and the two near-opposite pairs (Q1/Q3, Q2/Q4) -- where quadrant order
-    alone doesn't decide it -- fall back to whichever point sits closer to
-    the far quadrant boundary (225 degrees for Q1/Q3, 315 degrees for
-    Q2/Q4). Client-supplied logic (assign_classes_v2.py, 2026-11-24),
-    replacing the plain comparison; see Landmark-logic-Sharlene.pdf for the
-    original derivation this refines.
-
-    The smaller-angle point is class 1 (inferior); the larger-angle point is
-    class 2 (anterior) — per the client's 2026-11-27 correction, swapped
-    from the names used when this function was first written.
-
-    Returns
-    -------
-    (anterior_point, inferior_point, swapped)
-        swapped is True exactly when point_b (the model's raw second
-        channel) is the smaller-angle point of the pair — a plain count of
-        how often the two points land in that configuration, independent of
-        which anatomical name (anterior/inferior) each angle maps to.
-    """
-    cx, cy = centroid
-    ax, ay = point_a
-    bx, by = point_b
-
-    angle_a = math.degrees(math.atan2(ay - cy, ax - cx)) % 360.0
-    angle_b = math.degrees(math.atan2(by - cy, bx - cx)) % 360.0
-
-    def _quadrant(angle: float) -> str:
-        if angle < 90.0:
-            return "Q1"
-        if angle < 180.0:
-            return "Q2"
-        if angle < 270.0:
-            return "Q3"
-        return "Q4"
-
-    quad_a = _quadrant(angle_a)
-    quad_b = _quadrant(angle_b)
-
-    if quad_a == quad_b:
-        b_is_anterior = angle_b < angle_a
-    elif (quad_a, quad_b) in (("Q1", "Q2"), ("Q2", "Q3"), ("Q3", "Q4"), ("Q4", "Q1")):
-        b_is_anterior = False
-    elif (quad_a, quad_b) in (("Q2", "Q1"), ("Q3", "Q2"), ("Q4", "Q3"), ("Q1", "Q4")):
-        b_is_anterior = True
-    elif quad_a == "Q1" and quad_b == "Q3":
-        b_is_anterior = angle_b >= 225.0
-    elif quad_a == "Q2" and quad_b == "Q4":
-        b_is_anterior = angle_b >= 315.0
-    else:
-        b_is_anterior = True
-
-    # b_is_anterior is True exactly when point_b has the smaller angle of the
-    # pair. The local names below still follow that (smaller angle = variable
-    # "anterior", larger angle = variable "inferior"), as in this function's
-    # first version; the client's 2026-11-27 correction is applied only at
-    # the return below, by swapping which local name is reported as which —
-    # so the larger-angle point is now reported as anterior.
-    if b_is_anterior:
-        inferior, anterior = point_a, point_b
-        swapped = True
-    else:
-        inferior, anterior = point_b, point_a
-        swapped = False
-
-    return inferior, anterior, swapped
-
-
-# ---------------------------------------------------------------------------
 # Core inference (called from inference_jobs / inference_route)
 # ---------------------------------------------------------------------------
 
@@ -406,8 +295,7 @@ def run_landmark_inference_from_nifti(
     -------
     dict with keys: slices (flat list, each entry tagged with "frame" and
                     "slice"), avg_lm1, avg_lm2 (frame 0's), n_total,
-                    n_frames, n_collapsed, n_2ch, n_1ch_fallback,
-                    n_class_checked, n_class_swapped.
+                    n_frames, n_collapsed, n_2ch, n_1ch_fallback.
     """
     # --- Resolve device ---
     if torch_device is None:
@@ -478,8 +366,6 @@ def run_landmark_inference_from_nifti(
     n_collapsed = 0
     n_2ch_count = 0
     n_1ch_count = 0
-    n_class_checked = 0
-    n_class_swapped = 0
 
     total_steps = n_slices * len(frame_ids)
     for f_pos, f in enumerate(frame_ids):
@@ -516,30 +402,11 @@ def run_landmark_inference_from_nifti(
             lm1_x, lm1_y, hm1_max = _heatmap_to_coord(hm_lm1, H_orig, W_orig)
             lm2_x, lm2_y, hm2_max = _heatmap_to_coord(hm_lm2, H_orig, W_orig)
 
-            # --- RVIP anterior/inferior class check ---
-            # Model channel order (lm1/lm2) has no confirmed anatomical identity;
-            # verify it geometrically against the LV centroid and reorder so
-            # lm1 = anterior, lm2 = inferior, matching what compute_alignment_angle
-            # downstream assumes. Only possible when an LV cavity mask exists for
-            # this slice (2ch mode) — otherwise the raw model order is kept as-is.
-            lv_centroid = _lv_centroid_from_mask(seg_2d)
-            class_swapped = False
-            if lv_centroid is not None:
-                anterior_pt, inferior_pt, class_swapped = _assign_rvip_classes(
-                    (lm1_x, lm1_y), (lm2_x, lm2_y), lv_centroid
-                )
-                lm1_x, lm1_y = anterior_pt
-                lm2_x, lm2_y = inferior_pt
-                n_class_checked += 1
-                if class_swapped:
-                    n_class_swapped += 1
-
             logger.info(
                 f"[Landmark] frame {f} slice {i} [{model_used}] "
                 f"lm1=({lm1_x:.1f},{lm1_y:.1f}) max={hm1_max:.4f}  "
                 f"lm2=({lm2_x:.1f},{lm2_y:.1f}) max={hm2_max:.4f}  "
                 f"dist={sqrt((lm1_x-lm2_x)**2+(lm1_y-lm2_y)**2):.1f}"
-                + (f"  class_swapped={class_swapped} centroid={lv_centroid}" if lv_centroid is not None else "  class_check=skipped(no LV mask)")
             )
 
             # Distance and collapse flag — NEVER overwrite original coords
@@ -579,11 +446,6 @@ def run_landmark_inference_from_nifti(
                 "hm1_max": float(hm1_max),
                 "hm2_max": float(hm2_max),
                 "lm_dist": float(dist),
-                "class_check": {
-                    "checked": lv_centroid is not None,
-                    "swapped": class_swapped,
-                    "centroid": {"x": lv_centroid[0], "y": lv_centroid[1]} if lv_centroid is not None else None,
-                },
             })
 
     if progress_callback is not None:
@@ -597,9 +459,7 @@ def run_landmark_inference_from_nifti(
 
     logger.info(
         f"[Landmark] Done: {n_slices} slices x {len(frame_ids)} frame(s), "
-        f"{n_2ch_count} 2ch, {n_1ch_count} 1ch_fallback, {n_collapsed} collapsed, "
-        f"{n_class_checked} class_checked ({n_class_swapped} swapped), "
-        f"{n_slices * len(frame_ids) - n_class_checked} class_check_skipped(no LV mask)"
+        f"{n_2ch_count} 2ch, {n_1ch_count} 1ch_fallback, {n_collapsed} collapsed"
     )
 
     return {
@@ -611,6 +471,4 @@ def run_landmark_inference_from_nifti(
         "n_collapsed": n_collapsed,
         "n_2ch": n_2ch_count,
         "n_1ch_fallback": n_1ch_count,
-        "n_class_checked": n_class_checked,
-        "n_class_swapped": n_class_swapped,
     }
